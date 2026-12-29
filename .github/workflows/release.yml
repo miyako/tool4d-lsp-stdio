@@ -1,0 +1,395 @@
+name: Build and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # tool4d-lsp-stdio - macOS
+  # ---------------------------------------------------------------------------
+  tool4d-lsp-stdio-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+        include:
+          - arch: x64
+            target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - arch: arm64
+            target: aarch64-apple-darwin
+            runner: macos-15
+
+    runs-on: ${{ matrix.runner }}
+
+    env:
+      ARTIFACT: tool4d-lsp-stdio-macos-${{ matrix.arch }}
+      TARGET_DIR: ${{ github.workspace }}/target
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build tool4d-lsp-stdio
+        run: |
+          cargo build \
+            --release \
+            --locked \
+            --target "${{ matrix.target }}" \
+            --target-dir "${{ env.TARGET_DIR }}"
+
+          strip \
+            "${{ env.TARGET_DIR }}/${{ matrix.target }}/release/tool4d-lsp-stdio"
+
+          file \
+            "${{ env.TARGET_DIR }}/${{ matrix.target }}/release/tool4d-lsp-stdio"
+
+      - name: Import signing certificate
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          TMP_DIR=$(mktemp -d)
+          CERT_FILE="$TMP_DIR/cert.p12"
+          KEYCHAIN_FILE="$TMP_DIR/build.keychain-db"
+
+          echo "$CERTIFICATE_BASE64" | base64 --decode > "$CERT_FILE"
+
+          security create-keychain \
+            -p "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN_FILE"
+
+          security set-keychain-settings \
+            -lut 21600 \
+            "$KEYCHAIN_FILE"
+
+          security unlock-keychain \
+            -p "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN_FILE"
+
+          security import "$CERT_FILE" \
+            -P "$CERTIFICATE_PASSWORD" \
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "$KEYCHAIN_FILE"
+
+          security set-key-partition-list \
+            -S apple-tool:,apple: \
+            -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN_FILE"
+
+          security list-keychains \
+            -d user \
+            -s "$KEYCHAIN_FILE" login.keychain-db
+
+          echo "KEYCHAIN_FILE=$KEYCHAIN_FILE" >> "$GITHUB_ENV"
+          echo "TMP_DIR=$TMP_DIR" >> "$GITHUB_ENV"
+
+      - name: Sign binary
+        run: |
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_FILE" |
+            head -1 |
+            sed 's/.*"\(.*\)".*/\1/')
+
+          codesign \
+            --force \
+            --options runtime \
+            --timestamp \
+            --sign "$IDENTITY" \
+            "${{ env.TARGET_DIR }}/${{ matrix.target }}/release/tool4d-lsp-stdio"
+
+      - name: Notarize binary
+        env:
+          APPLE_ID: ${{ secrets.NOTARYTOOL_APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.NOTARYTOOL_PASSWORD }}
+          TEAM_ID: ${{ secrets.NOTARYTOOL_TEAM_ID }}
+        run: |
+          ZIP_FILE=$(mktemp /tmp/tool4d-lsp-stdio.XXXXXX.zip)
+
+          ditto \
+            -c \
+            -k \
+            --keepParent \
+            "${{ env.TARGET_DIR }}/${{ matrix.target }}/release/tool4d-lsp-stdio" \
+            "$ZIP_FILE"
+
+          python3 .github/scripts/notarize.py --archive "$ZIP_FILE"
+
+      - name: Archive
+        run: |
+          mkdir -p staging
+
+          cp \
+            "${{ env.TARGET_DIR }}/${{ matrix.target }}/release/tool4d-lsp-stdio" \
+            staging/tool4d-lsp-stdio
+
+          tar \
+            -cJf "${{ env.ARTIFACT }}.tar.xz" \
+            -C staging \
+            tool4d-lsp-stdio
+
+      - name: Cleanup keychain
+        if: always()
+        run: |
+          if [ -n "${KEYCHAIN_FILE:-}" ]; then
+            security delete-keychain "$KEYCHAIN_FILE" 2>/dev/null || true
+          fi
+
+          if [ -n "${TMP_DIR:-}" ]; then
+            rm -rf "$TMP_DIR"
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ env.ARTIFACT }}.tar.xz
+          if-no-files-found: error
+          retention-days: 5
+
+  # ---------------------------------------------------------------------------
+  # tool4d-lsp-stdio - Windows
+  # ---------------------------------------------------------------------------
+  tool4d-lsp-stdio-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            runner: windows-2022
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+
+    runs-on: ${{ matrix.runner }}
+
+    env:
+      ARTIFACT: tool4d-lsp-stdio-windows-${{ matrix.arch }}
+      TARGET_DIR: ${{ github.workspace }}/target
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build tool4d-lsp-stdio
+        run: cargo build --release --locked --target "${{ matrix.target }}" --target-dir "${{ env.TARGET_DIR }}"
+
+      - name: Archive
+        shell: bash
+        run: |
+          mkdir -p staging
+
+          cp \
+            "${{ env.TARGET_DIR }}/${{ matrix.target }}/release/tool4d-lsp-stdio.exe" \
+            staging/tool4d-lsp-stdio.exe
+
+          tar \
+            -cJf "${{ env.ARTIFACT }}.tar.xz" \
+            -C staging \
+            tool4d-lsp-stdio.exe
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ env.ARTIFACT }}.tar.xz
+          if-no-files-found: error
+          retention-days: 5
+
+  # ---------------------------------------------------------------------------
+  # tool4d-lsp-stdio - Linux
+  # ---------------------------------------------------------------------------
+  tool4d-lsp-stdio-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+        include:
+          - arch: x64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04
+
+    runs-on: ${{ matrix.runner }}
+
+    env:
+      ARTIFACT: tool4d-lsp-stdio-linux-${{ matrix.arch }}
+      TARGET_DIR: ${{ github.workspace }}/target
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install cross-compilation tools
+        if: matrix.arch == 'arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build tool4d-lsp-stdio
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.arch == 'arm64' && 'aarch64-linux-gnu-gcc' || '' }}
+        run: |
+          cargo build \
+            --release \
+            --locked \
+            --target "${{ matrix.target }}" \
+            --target-dir "${{ env.TARGET_DIR }}"
+
+          strip \
+            "${{ env.TARGET_DIR }}/${{ matrix.target }}/release/tool4d-lsp-stdio" \
+            || aarch64-linux-gnu-strip \
+              "${{ env.TARGET_DIR }}/${{ matrix.target }}/release/tool4d-lsp-stdio" \
+            || true
+
+          file \
+            "${{ env.TARGET_DIR }}/${{ matrix.target }}/release/tool4d-lsp-stdio"
+
+      - name: Archive
+        run: |
+          mkdir -p staging
+
+          cp \
+            "${{ env.TARGET_DIR }}/${{ matrix.target }}/release/tool4d-lsp-stdio" \
+            staging/tool4d-lsp-stdio
+
+          tar \
+            -cJf "${{ env.ARTIFACT }}.tar.xz" \
+            -C staging \
+            tool4d-lsp-stdio
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ env.ARTIFACT }}.tar.xz
+          if-no-files-found: error
+          retention-days: 5
+
+  # ---------------------------------------------------------------------------
+  # Windows Authenticode signing (central miyako/4d-windows-signing service)
+  # ---------------------------------------------------------------------------
+  windows-sign-upload:
+    needs:
+      - tool4d-lsp-stdio-windows
+    if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+      artifact-digest: ${{ steps.unsigned.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Download release archives and plan
+        uses: actions/download-artifact@v4
+        with:
+          path: downloads
+      - name: Stage unsigned Windows executables
+        run: python .github/scripts/windows_signing.py stage --downloads downloads --output unsigned
+      - name: Upload unsigned Windows executables
+        id: unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-sign:
+    needs: windows-sign-upload
+    if: ${{ always() && !cancelled() && needs.windows-sign-upload.result == 'success' }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: miyako/4d-windows-signing/.github/workflows/sign-windows.yml@64b109de5473650452815bffe045dc2006abfaf4
+    with:
+      unsigned-artifact-id: ${{ needs.windows-sign-upload.outputs.artifact-id }}
+      unsigned-artifact-digest: ${{ needs.windows-sign-upload.outputs.artifact-digest }}
+
+  # ---------------------------------------------------------------------------
+  # Create GitHub Release
+  # ---------------------------------------------------------------------------
+  release:
+    if: ${{ always() && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    needs:
+      - tool4d-lsp-stdio-macos
+      - tool4d-lsp-stdio-windows
+      - tool4d-lsp-stdio-linux
+      - windows-sign-upload
+      - windows-sign
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout release helpers
+        uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloads
+
+      - name: Replace Windows executables with signed copies
+        run: python .github/scripts/windows_signing.py apply --downloads downloads
+
+      - name: Remove signing intermediates
+        run: rm -rf downloads/windows-unsigned-* downloads/windows-signed-*
+
+      - name: Assemble release archives and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          find downloads -name '*.tar.xz' -exec cp {} artifacts/ \;
+          cd artifacts
+          sha256sum *.tar.xz > SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+      - name: List assets
+        run: ls -lh artifacts/
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ inputs.tag }}
+          generate_release_notes: true
+          files: |
+            artifacts/*.tar.xz
+            artifacts/SHA256SUMS
